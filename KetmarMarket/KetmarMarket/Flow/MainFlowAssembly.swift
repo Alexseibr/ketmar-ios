@@ -35,6 +35,7 @@ final class MainFlowAssembly: Assembly {
         container.register(WebViewViewController.self) { (resolver, delegate: WebViewViewControllerDelegate) in
             WebViewViewController(
                 viewModel: resolver.resolve(WebViewViewModel.self)!,
+                locationManager: resolver.resolve(LocationManager.self)!,
                 delegate: delegate
             )
         }

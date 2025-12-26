@@ -6,18 +6,29 @@ import CoreLocation
 class WebViewViewController: UIViewController {
     
     private let viewModel: WebViewViewModel
+    private let locationManager: LocationManager
+
     private weak var delegate: WebViewViewControllerDelegate?
 
     private lazy var webView: WKWebView = {
         let contentController = WKUserContentController()
-        
+
+        // Geolocation Interceptor Script
+        let geolocationScript = WKUserScript(
+            source: WebViewScripts.interceptGeolocation.script,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        )
+        contentController.addUserScript(geolocationScript)
+        contentController.add(self, name: WebViewScripts.interceptGeolocation.rawValue)
+
         // Fetch Observer Script
-        let script = WKUserScript(
+        let fetchScript = WKUserScript(
             source: WebViewScripts.observeFetch.script,
             injectionTime: .atDocumentStart,
             forMainFrameOnly: false
         )
-        contentController.addUserScript(script)
+        contentController.addUserScript(fetchScript)
         contentController.add(self, name: WebViewScripts.observeFetch.rawValue)
 
         let config = WKWebViewConfiguration()
@@ -29,10 +40,14 @@ class WebViewViewController: UIViewController {
 
     init(
         viewModel: WebViewViewModel,
+        locationManager: LocationManager,
         delegate: WebViewViewControllerDelegate?
     ) {
         self.viewModel = viewModel
+        self.locationManager = locationManager
+
         self.delegate = delegate
+
         super.init(nibName: nil, bundle: nil)
     }
     
@@ -46,6 +61,7 @@ class WebViewViewController: UIViewController {
     }
 
     deinit {
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: WebViewScripts.interceptGeolocation.rawValue)
         webView.configuration.userContentController.removeScriptMessageHandler(forName: WebViewScripts.observeFetch.rawValue)
     }
 
@@ -53,11 +69,16 @@ class WebViewViewController: UIViewController {
         super.viewDidLoad()
         setupView()
         setupConstraints()
+        setupLocationManager()
         
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         loadBaseURL()
+    }
+    
+    private func setupLocationManager() {
+        locationManager.requestLocationPermission()
     }
 
     private func setupView() {
@@ -102,8 +123,19 @@ extension WebViewViewController: WKScriptMessageHandler {
         _ userContentController: WKUserContentController,
         didReceive message: WKScriptMessage
     ) {
-        guard message.name == WebViewScripts.observeFetch.rawValue else { return }
+        switch message.name {
+        case WebViewScripts.interceptGeolocation.rawValue:
+            handleGeolocationMessage(message)
 
+        case WebViewScripts.observeFetch.rawValue:
+            handleFetchMessage(message)
+
+        default:
+            break
+        }
+    }
+    
+    private func handleFetchMessage(_ message: WKScriptMessage) {
         guard let body = message.body as? [String: Any],
               let urlString = body["url"] as? String
         else { return }
@@ -113,6 +145,73 @@ extension WebViewViewController: WKScriptMessageHandler {
         fetchLocalStorageData { [weak self] authToken in
             self?.viewModel.handleAuthToken(authToken)
         }
+    }
+
+    private func handleGeolocationMessage(_ message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any],
+              let type = body["type"] as? String,
+              type == "getCurrentPosition",
+              let callbackId = body["callbackId"] as? Int
+        else { return }
+        
+        handleGetCurrentPosition(callbackId: callbackId)
+    }
+    
+    private func handleGetCurrentPosition(callbackId: Int) {
+        guard locationManager.isAuthorized else {
+            injectLocationError(callbackId: callbackId, code: 1, message: "Location permission denied")
+            return
+        }
+        
+        if let location = locationManager.currentLocation {
+            injectLocation(location, callbackId: callbackId)
+        } else {
+            locationManager.requestLocation()
+            
+            // Wait a bit for location update
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                guard let self = self else { return }
+                if let location = self.locationManager.currentLocation {
+                    self.injectLocation(location, callbackId: callbackId)
+                } else {
+                    self.injectLocationError(callbackId: callbackId, code: 2, message: "Position unavailable")
+                }
+            }
+        }
+    }
+    
+    private func injectLocation(_ location: CLLocation, callbackId: Int) {
+        let timestamp = location.timestamp.timeIntervalSince1970 * 1000 // Convert to milliseconds
+        
+        let positionDict: [String: Any] = [
+            "coords": [
+                "latitude": location.coordinate.latitude,
+                "longitude": location.coordinate.longitude,
+                "altitude": location.altitude,
+                "accuracy": location.horizontalAccuracy,
+                "altitudeAccuracy": location.verticalAccuracy
+            ],
+            "timestamp": timestamp,
+            "callbackId": callbackId
+        ]
+        
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: positionDict),
+              let jsonString = String(data: jsonData, encoding: .utf8) else { return }
+        
+        webView.evaluateJavaScript("didUpdateLocation(\(jsonString))")
+    }
+    
+    private func injectLocationError(callbackId: Int, code: Int, message: String) {
+        let errorDict: [String: Any] = [
+            "code": code,
+            "message": message,
+            "callbackId": callbackId
+        ]
+        
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: errorDict),
+              let jsonString = String(data: jsonData, encoding: .utf8) else { return }
+        
+        webView.evaluateJavaScript("didFailLocation(\(jsonString))")
     }
 }
 
@@ -125,6 +224,7 @@ extension WebViewViewController: WKUIDelegate {
         initiatedByFrame frame: WKFrameInfo,
         decisionHandler: @escaping (WKPermissionDecision) -> Void
     ) {
+        // Deny the web permission request since we're handling it natively
         decisionHandler(.deny)
     }
 }
