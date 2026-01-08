@@ -2,6 +2,7 @@ import SnapKit
 import UIKit
 import WebKit
 import CoreLocation
+import AVFoundation
 
 class WebViewViewController: UIViewController {
     
@@ -33,6 +34,8 @@ class WebViewViewController: UIViewController {
 
         let config = WKWebViewConfiguration()
         config.userContentController = contentController
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
 
         let wv = WKWebView(frame: .zero, configuration: config)
         return wv
@@ -79,6 +82,25 @@ class WebViewViewController: UIViewController {
     
     private func setupLocationManager() {
         locationManager.requestLocationPermission()
+    }
+    
+    private func requestCameraPermission(completion: @escaping (Bool) -> Void) {
+        let cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        
+        switch cameraAuthStatus {
+        case .authorized:
+            completion(true)
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { granted in
+                DispatchQueue.main.async {
+                    completion(granted)
+                }
+            }
+        case .denied, .restricted:
+            completion(false)
+        @unknown default:
+            completion(false)
+        }
     }
 
     private func setupView() {
@@ -226,6 +248,24 @@ extension WebViewViewController: WKUIDelegate {
     ) {
         // Deny the web permission request since we're handling it natively
         decisionHandler(.deny)
+    }
+    
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        // Запрашиваем разрешение у системы
+        switch type {
+        case .camera:
+            requestCameraPermission { granted in
+                decisionHandler(granted ? .grant : .deny)
+            }
+        @unknown default:
+            decisionHandler(.deny)
+        }
     }
 }
 
